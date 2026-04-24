@@ -1,17 +1,27 @@
 # kube-net-assassin
 
+CLI tool that inspects a live Kubernetes cluster's LoadBalancer services and Istio gateway pods, fetches Envoy config via `kubectl port-forward`, and renders a text tree of network routing (LB → ports → routes → services → pods, including VirtualServices and AuthorizationPolicies).
+
 ## Toolchain
 
-- Managed by **uv** (not pip/poetry). Use `uv run`, `uv add`, `uv sync` etc.
-- Python **3.14** (pinned in `.python-version`). Do not downgrade or use a different interpreter.
-- Entry point: `main.py` (`uv run python main.py`).
-- No `uv.lock` yet — running `uv sync` will generate one.
+- Managed by **uv**. Use `uv run`, `uv add`, `uv sync` — not pip/poetry.
+- Python **3.14** (pinned in `.python-version`). Do not downgrade.
+- Dependencies: `click`, `kubernetes`.
 
-## Project structure
+## Running
 
-- `main.py` — sole entry point, bare skeleton.
-- `config.yaml/` — currently an **empty directory** (likely meant to be a config file, not a directory).
+```sh
+uv run python main.py --context <kubectl-context> tree            # text tree to stdout
+uv run python main.py --context <kubectl-context> --debug tree    # dumps raw Envoy config
+```
+
+Requires a live cluster and `kubectl` in PATH. Uses `kubectl port-forward` to reach Envoy's `:15000/config_dump` on gateway pods.
+
+## Architecture
+
+- **Single file**: `main.py` — all logic (Click CLI, K8s API queries, Envoy parsing, diagram rendering).
+- `config.yaml/` is an empty directory — likely a mistake (should be a file, not a directory).
 
 ## Status
 
-Early scaffold — no tests, no linter, no CI. When adding tooling or tests, update `pyproject.toml` and this file.
+No tests, no linter, no CI yet. When adding any, update `pyproject.toml` and this file.
