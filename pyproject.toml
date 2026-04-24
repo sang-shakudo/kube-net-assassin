@@ -1,0 +1,12 @@
+[project]
+name = "kube-net-assassin"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "click>=8.3.3",
+    "graphviz>=0.21",
+    "kubernetes>=35.0.0",
+    "pillow>=12.2.0",
+]
