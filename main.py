@@ -549,5 +549,339 @@ def _ap_matches_pod(ap: dict, pod_labels: dict) -> bool:
     return selector_matches(sel, pod_labels)
 
 
+def _collect_graph_nodes_edges(all_ns_data, context, debug, svc_lookup, pods_by_ns, virtual_services):
+    nodes = []
+    edges = []
+    seen_nodes = set()
+
+    def add_node(nid, label, kind, ns=""):
+        if nid not in seen_nodes:
+            seen_nodes.add(nid)
+            nodes.append({"data": {"id": nid, "label": label, "kind": kind, "ns": ns}})
+
+    for ns, data in all_ns_data.items():
+        lb_services = sorted(
+            [s for s in data["services"] if s.spec.type == "LoadBalancer"],
+            key=lambda s: s.metadata.name,
+        )
+        if not lb_services:
+            continue
+
+        for lb_svc in lb_services:
+            lb_id = f"lb:{ns}/{lb_svc.metadata.name}"
+            lb_selector = lb_svc.spec.selector or {}
+            add_node(lb_id, lb_svc.metadata.name, "lb", ns)
+
+            matched_pods = sorted(
+                [p for p in data["pods"] if selector_matches(lb_selector, p.metadata.labels or {})],
+                key=lambda p: p.metadata.name,
+            )
+
+            gateway_pod = next((p for p in matched_pods if is_istio_gateway(p)), None)
+
+            if gateway_pod:
+                gw_id = f"gw:{ns}/{gateway_pod.metadata.name}"
+                add_node(gw_id, gateway_pod.metadata.name, "gateway", ns)
+
+                pod_name = gateway_pod.metadata.name
+                namespace = gateway_pod.metadata.namespace
+                envoy_data = fetch_envoy_config(pod_name, namespace, context, debug)
+                if envoy_data is None:
+                    edges.append({"data": {"source": lb_id, "target": gw_id, "label": ""}})
+                    continue
+
+                extracted = extract_envoy_data(envoy_data)
+                listeners = extracted["listeners"]
+                routes = extracted["routes"]
+
+                lb_ports = lb_svc.spec.ports or []
+                for port_spec in lb_ports:
+                    target_port = resolve_target_port(port_spec, gateway_pod)
+                    if target_port is None:
+                        target_port = port_spec.port
+
+                    port_id = f"port:{ns}/{lb_svc.metadata.name}/{port_spec.port}-{target_port}"
+                    add_node(port_id, f":{port_spec.port} → :{target_port}", "port", ns)
+                    edges.append({"data": {"source": lb_id, "target": port_id, "label": ""}})
+                    edges.append({"data": {"source": port_id, "target": gw_id, "label": ""}})
+
+                    listener = listeners.get(int(target_port))
+                    if listener is None:
+                        continue
+
+                    for fc in listener.get("filter_chains", []):
+                        rc_name = fc.get("route_config_name")
+                        route_config = None
+                        if rc_name and rc_name in routes:
+                            route_config = routes[rc_name]
+                        elif fc.get("inline_route_config"):
+                            route_config = fc["inline_route_config"]
+                        if route_config is None:
+                            continue
+
+                        sn = fc.get("server_names", [])
+                        route_label = rc_name or "(inline)"
+                        if sn:
+                            route_label += f"\nSNI: {', '.join(sn)}"
+                        route_id = f"route:{ns}/{lb_svc.metadata.name}/{rc_name or 'inline'}:{target_port}"
+                        add_node(route_id, route_label, "route", ns)
+                        edges.append({"data": {"source": gw_id, "target": route_id, "label": f":{target_port}"}})
+
+                        routing = _extract_routing_from_route(route_config)
+
+                        by_domain: dict[str, list[dict]] = {}
+                        domain_order: list[str] = []
+                        for entry in routing:
+                            domains = entry["domains"]
+                            dom_str = ", ".join(domains) if domains else "*"
+                            if dom_str not in by_domain:
+                                domain_order.append(dom_str)
+                            by_domain.setdefault(dom_str, []).append(entry)
+
+                        for dom_str in domain_order:
+                            entries = by_domain[dom_str]
+
+                            vs = find_virtualservice_for_host(virtual_services, dom_str)
+
+                            if vs:
+                                vs_id = f"vs:{vs['metadata']['namespace']}/{vs['metadata']['name']}"
+                                add_node(vs_id, vs["metadata"]["name"], "vs", vs["metadata"]["namespace"])
+                                edges.append({"data": {"source": route_id, "target": vs_id, "label": dom_str}})
+                                host_target_id = vs_id
+                            else:
+                                host_id = f"host:{dom_str}"
+                                add_node(host_id, dom_str, "host", ns)
+                                edges.append({"data": {"source": route_id, "target": host_id, "label": ""}})
+                                host_target_id = host_id
+
+                            for entry in entries:
+                                cluster = entry["cluster"]
+                                svc_name, svc_ns, svc_port = parse_envoy_cluster_name(cluster)
+                                svc_key = f"{svc_ns}/{svc_name}" if svc_ns and svc_name else None
+                                svc_obj = svc_lookup.get(svc_key) if svc_key else None
+
+                                if svc_obj:
+                                    svc_id = f"svc:{svc_ns}/{svc_name}"
+                                    safe_svc_port = svc_port or next(
+                                        (p.port for p in (svc_obj.spec.ports or []) if p.port == svc_port), None
+                                    ) or (svc_obj.spec.ports[0].port if svc_obj.spec.ports else 0)
+                                    add_node(svc_id, f"{svc_name}:{safe_svc_port}", "svc", svc_ns)
+                                    edges.append({"data": {"source": host_target_id, "target": svc_id, "label": entry["match"]}})
+
+                                    svc_selector = svc_obj.spec.selector or {}
+                                    for pod in sorted(
+                                        [p for p in pods_by_ns.get(svc_ns or "", [])
+                                         if selector_matches(svc_selector, p.metadata.labels or {})],
+                                        key=lambda p: p.metadata.name,
+                                    ):
+                                        pod_id = f"pod:{pod.metadata.namespace}/{pod.metadata.name}"
+                                        add_node(pod_id, pod.metadata.name, "pod", pod.metadata.namespace)
+                                        edges.append({"data": {"source": svc_id, "target": pod_id, "label": ""}})
+                                else:
+                                    cluster_id = f"cluster:{cluster}"
+                                    add_node(cluster_id, cluster, "cluster", "")
+                                    edges.append({"data": {"source": host_target_id, "target": cluster_id, "label": entry["match"]}})
+
+                for ap in data["auth_policies"]:
+                    sel = ap.get("spec", {}).get("selector", {}).get("matchLabels", {}) or {}
+                    if not sel or selector_matches(sel, gateway_pod.metadata.labels or {}):
+                        ap_id = f"ap:{ns}/{ap['metadata']['name']}"
+                        add_node(ap_id, ap["metadata"]["name"], "ap", ns)
+                        edges.append({"data": {"source": gw_id, "target": ap_id, "label": "authz"}})
+            else:
+                for pod in matched_pods:
+                    pod_id = f"pod:{pod.metadata.namespace}/{pod.metadata.name}"
+                    add_node(pod_id, pod.metadata.name, "pod", pod.metadata.namespace)
+                    edges.append({"data": {"source": lb_id, "target": pod_id, "label": ""}})
+
+    return nodes, edges
+
+
+_HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>kube-net-assassin</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.31.4/cytoscape.min.js"></script>
+<script src="https://unpkg.com/dagre@0.8.5/dist/dagre.min.js"></script>
+<script src="https://unpkg.com/cytoscape-dagre@2.5.0/cytoscape-dagre.js"></script>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #1a1a2e; color: #e0e0e0; }
+#cy { width: 100vw; height: 100vh; }
+#legend {
+  position: absolute; top: 12px; left: 12px; background: rgba(26,26,46,0.92);
+  border: 1px solid #333; border-radius: 8px; padding: 10px 14px; z-index: 999;
+  font-size: 13px; line-height: 1.8;
+}
+#legend b { margin-right: 6px; }
+.dot { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: middle; margin-right: 4px; }
+#tooltip {
+  display: none; position: absolute; background: #2a2a3e; border: 1px solid #555;
+  border-radius: 6px; padding: 8px 12px; font-size: 12px; max-width: 320px;
+  z-index: 1000; pointer-events: none;
+}
+</style>
+</head>
+<body>
+<div id="cy"></div>
+<div id="legend">
+  <div><span class="dot" style="background:#4A90D9"></span><b>LoadBalancer</b></div>
+  <div><span class="dot" style="background:#00BCD4"></span><b>Gateway</b></div>
+  <div><span class="dot" style="background:#7BB3E0"></span><b>Port</b></div>
+  <div><span class="dot" style="background:#F5A623"></span><b>Route</b></div>
+  <div><span class="dot" style="background:#50E3C2"></span><b>VirtualService</b></div>
+  <div><span class="dot" style="background:#BD10E0"></span><b>Host</b></div>
+  <div><span class="dot" style="background:#7ED321"></span><b>Service</b></div>
+  <div><span class="dot" style="background:#F8E71C"></span><b>Cluster</b></div>
+  <div><span class="dot" style="background:#9E9E9E"></span><b>Pod</b></div>
+  <div><span class="dot" style="background:#D0021B"></span><b>AuthPolicy</b></div>
+</div>
+<div id="tooltip"></div>
+<script>
+var nodes = __NODES__;
+var edges = __EDGES__;
+
+var cy = cytoscape({
+  container: document.getElementById('cy'),
+  elements: { nodes: nodes, edges: edges },
+  layout: {
+    name: 'dagre',
+    rankDir: 'LR',
+    nodeSep: 50,
+    rankSep: 120,
+    spacingFactor: 1.2,
+  },
+  style: [
+    {
+      selector: 'node',
+      style: {
+        'label': 'data(label)',
+        'text-wrap': 'wrap',
+        'text-valign': 'center',
+        'text-halign': 'center',
+        'font-size': '11px',
+        'color': '#fff',
+        'width': 'label',
+        'height': 'label',
+        'padding': '8px',
+        'shape': 'round-rectangle',
+        'background-color': '#555',
+        'text-outline-width': 0,
+        'text-outline-color': '#000',
+        'border-width': 1.5,
+        'border-color': '#888',
+        'font-family': '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+      }
+    },
+    { selector: 'node[kind="lb"]',      style: { 'background-color': '#4A90D9', 'border-color': '#6AB0F9', 'shape': 'round-rectangle' } },
+    { selector: 'node[kind="gateway"]',  style: { 'background-color': '#00BCD4', 'border-color': '#26C6DA', 'shape': 'round-rectangle' } },
+    { selector: 'node[kind="port"]',     style: { 'background-color': '#7BB3E0', 'border-color': '#99CCEE', 'shape': 'round-rectangle' } },
+    { selector: 'node[kind="route"]',    style: { 'background-color': '#F5A623', 'border-color': '#FFBF40', 'color': '#1a1a2e', 'shape': 'round-rectangle' } },
+    { selector: 'node[kind="vs"]',       style: { 'background-color': '#50E3C2', 'border-color': '#70F5D5', 'color': '#1a1a2e', 'shape': 'round-rectangle' } },
+    { selector: 'node[kind="host"]',     style: { 'background-color': '#BD10E0', 'border-color': '#D540FF', 'shape': 'round-rectangle' } },
+    { selector: 'node[kind="svc"]',      style: { 'background-color': '#7ED321', 'border-color': '#9FE84D', 'color': '#1a1a2e', 'shape': 'round-rectangle' } },
+    { selector: 'node[kind="cluster"]',  style: { 'background-color': '#F8E71C', 'border-color': '#FFEB3B', 'color': '#1a1a2e', 'shape': 'round-rectangle' } },
+    { selector: 'node[kind="pod"]',      style: { 'background-color': '#9E9E9E', 'border-color': '#BDBDBD', 'color': '#1a1a2e', 'shape': 'round-rectangle' } },
+    { selector: 'node[kind="ap"]',       style: { 'background-color': '#D0021B', 'border-color': '#F44336', 'shape': 'round-rectangle' } },
+    {
+      selector: 'edge',
+      style: {
+        'width': 1.5,
+        'line-color': '#888',
+        'target-arrow-color': '#888',
+        'target-arrow-shape': 'triangle',
+        'curve-style': 'bezier',
+        'label': 'data(label)',
+        'font-size': '10px',
+        'color': '#bbb',
+        'text-rotation': 'autorotate',
+        'text-outline-width': 2,
+        'text-outline-color': '#1a1a2e',
+      }
+    },
+    {
+      selector: 'edge[label="authz"]',
+      style: { 'line-style': 'dashed', 'line-color': '#D0021B', 'target-arrow-color': '#D0021B' }
+    },
+    {
+      selector: 'node:selected',
+      style: { 'border-width': 3, 'border-color': '#fff' }
+    },
+  ],
+});
+
+var tooltip = document.getElementById('tooltip');
+cy.on('mouseover', 'node', function(e){
+  var d = e.target.data();
+  tooltip.innerHTML = '<b>' + d.label.replace(/\\n/g,' ') + '</b><br/>type: ' + d.kind + (d.ns ? '<br/>ns: ' + d.ns : '');
+  tooltip.style.display = 'block';
+});
+cy.on('tapdrag', 'node', function(e){
+  var pos = e.renderedPosition;
+  tooltip.style.left = (pos.x + 15) + 'px';
+  tooltip.style.top = (pos.y - 10) + 'px';
+});
+cy.on('mouseout', 'node', function(){ tooltip.style.display = 'none'; });
+</script>
+</body>
+</html>"""
+
+
+@main.command()
+@click.option("--output", "-o", default="network.html", help="Output HTML file path.")
+@click.pass_context
+def diagram(ctx, output):
+    nodes, edges = _build_diagram_data(ctx)
+    html = _HTML_TEMPLATE.replace("__NODES__", json.dumps(nodes)).replace("__EDGES__", json.dumps(edges))
+    with open(output, "w") as f:
+        f.write(html)
+    click.echo(output)
+
+
+def _build_diagram_data(ctx):
+    context = ctx.obj["context"]
+    debug = ctx.obj["debug"]
+    k8s_config.load_kube_config(context=context)
+
+    v1 = client.CoreV1Api()
+    custom = client.CustomObjectsApi()
+
+    services = v1.list_service_for_all_namespaces().items
+    pods = v1.list_pod_for_all_namespaces().items
+    virtual_services = custom.list_cluster_custom_object(
+        group="networking.istio.io", version="v1beta1", plural="virtualservices"
+    ).get("items", [])
+    auth_policies = custom.list_cluster_custom_object(
+        group="security.istio.io", version="v1beta1", plural="authorizationpolicies"
+    ).get("items", [])
+
+    svc_lookup: dict[str, dict] = {}
+    for svc in services:
+        key = f"{svc.metadata.namespace}/{svc.metadata.name}"
+        svc_lookup[key] = svc
+
+    pods_by_ns: dict[str, list] = {}
+    for pod in pods:
+        pods_by_ns.setdefault(pod.metadata.namespace, []).append(pod)
+
+    ns_data: dict[str, dict] = {}
+    for svc in services:
+        ns = svc.metadata.namespace
+        ns_data.setdefault(ns, {"services": [], "pods": [], "auth_policies": []})
+        ns_data[ns]["services"].append(svc)
+    for pod in pods:
+        ns = pod.metadata.namespace
+        ns_data.setdefault(ns, {"services": [], "pods": [], "auth_policies": []})
+        ns_data[ns]["pods"].append(pod)
+    for ap in auth_policies:
+        ns = ap["metadata"]["namespace"]
+        ns_data.setdefault(ns, {"services": [], "pods": [], "auth_policies": []})
+        ns_data[ns]["auth_policies"].append(ap)
+
+    return _collect_graph_nodes_edges(ns_data, context, debug, svc_lookup, pods_by_ns, virtual_services)
+
+
 if __name__ == "__main__":
     main()
